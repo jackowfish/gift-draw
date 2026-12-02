@@ -285,7 +285,7 @@ main {
 .bulb {
   position: absolute;
   left: var(--x);
-  top: 10px;
+  top: 15px;
   width: 11px;
   height: 15px;
   margin-left: -5.5px;

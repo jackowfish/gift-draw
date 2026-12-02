@@ -282,7 +282,7 @@ io.on("connection", (socket) => {
 
     socket.data = { roomId, memberId: id, isHost };
     socket.join(roomId);
-    ack?.({ memberId: id, isHost });
+    ack?.({ memberId: id, isHost, name: cleanName, email: cleanEmail });
     broadcast(roomId);
   });
 
@@ -292,7 +292,8 @@ io.on("connection", (socket) => {
     const r = await loadRoom(roomId);
     if (!r) return ack?.({ error: "room not found" });
     if (r.state === "drawn") return ack?.({ error: "draw already happened" });
-    const existing = r.members[memberId] || {};
+    const existing = r.members[memberId];
+    if (!existing) return ack?.({ error: "removed" });
     const cleanName = (name ?? existing.name ?? "").toString().trim().slice(0, 40);
     const cleanEmail = (email ?? existing.email ?? "").toString().trim().slice(0, 120);
     // Only the host can mark themselves as not participating in the draw.
@@ -318,6 +319,12 @@ io.on("connection", (socket) => {
     if (target === r.meta.hostId) return ack?.({ error: "cannot kick host" });
     if (r.state === "drawn") return ack?.({ error: "draw already happened" });
     await redis.hdel(keys.members(roomId), target);
+    for (const s of await io.in(roomId).fetchSockets()) {
+      if (s.data?.memberId === target) {
+        s.emit("kicked");
+        s.leave(roomId);
+      }
+    }
     ack?.({ ok: true });
     broadcast(roomId);
   });

@@ -9,6 +9,9 @@ const store = {
   set(roomId, data) {
     localStorage.setItem(`gd:${roomId}`, JSON.stringify(data));
   },
+  drop(roomId) {
+    localStorage.removeItem(`gd:${roomId}`);
+  },
 };
 
 const profile = {
@@ -27,15 +30,49 @@ let me = { roomId: null, memberId: null, isHost: false };
 let latest = null;
 let updateTimer = null;
 
-function show(el) { el.classList.remove("hidden"); }
-function hide(el) { el.classList.add("hidden"); }
+const show = (el) => el.classList.remove("hidden");
+const hide = (el) => el.classList.add("hidden");
+const isEmailValid = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+const hashCode = () =>
+  location.hash.length > 1 ? location.hash.slice(1).toUpperCase() : "";
 
-function isEmailValid(e) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+const canShare = !!navigator.share && matchMedia("(pointer: coarse)").matches;
+const inviteLabel = canShare ? "Share invite" : "Copy invite";
+$("copyLinkText").textContent = inviteLabel;
+
+let toastTimer = null;
+function toast(msg, { error = false } = {}) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.toggle("error", error);
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 3200);
 }
 
-function hashCode() {
-  return location.hash.length > 1 ? location.hash.slice(1).toUpperCase() : "";
+// Two-tap confirm: the first tap arms the button, the second runs the action.
+function confirmTap(btn, armedLabel, labelEl = btn) {
+  if (btn.dataset.armed) {
+    disarm(btn, labelEl);
+    return true;
+  }
+  btn.dataset.armed = "1";
+  btn.dataset.label = labelEl.textContent;
+  labelEl.textContent = armedLabel;
+  btn.classList.add("confirm");
+  btn._disarm = setTimeout(() => disarm(btn, labelEl), 3000);
+  return false;
+}
+function disarm(btn, labelEl = btn) {
+  if (!btn.dataset.armed) return;
+  clearTimeout(btn._disarm);
+  labelEl.textContent = btn.dataset.label;
+  delete btn.dataset.armed;
+  btn.classList.remove("confirm");
+}
+
+function lobbyError(msg) {
+  $("lobbyErr").textContent = msg;
 }
 
 function applyHashMode() {
@@ -43,25 +80,28 @@ function applyHashMode() {
   const p = profile.get();
   if (p.name && !$("name").value) $("name").value = p.name;
   if (p.email && !$("email").value) $("email").value = p.email;
+  lobbyError("");
 
-  if (code) {
-    $("createBlock").classList.add("hidden");
-    $("joinBlock").classList.remove("hidden");
-    $("lobbyTagline").classList.add("hidden");
-    $("joinBanner").classList.remove("hidden");
+  if (code && !socket && store.get(code)?.memberId) {
+    // Returning member: skip the join screen and rejoin with stored identity.
+    enterRoom(code);
+    return;
+  }
+
+  const joining = !!code;
+  $("createBlock").classList.toggle("hidden", joining);
+  $("joinBlock").classList.toggle("hidden", !joining);
+  $("lobbyTagline").classList.toggle("hidden", joining);
+  $("joinBanner").classList.toggle("hidden", !joining);
+  if (joining) {
     $("joinBannerCode").textContent = code;
     $("joinCode").value = code;
     setTimeout(() => {
       if (!$("name").value) $("name").focus();
       else if (!$("email").value) $("email").focus();
     }, 50);
-  } else {
-    $("createBlock").classList.remove("hidden");
-    $("joinBlock").classList.add("hidden");
-    $("lobbyTagline").classList.remove("hidden");
-    $("joinBanner").classList.add("hidden");
   }
-  if (typeof syncLobbyEmailVisibility === "function") syncLobbyEmailVisibility();
+  syncLobbyEmailVisibility();
 }
 
 async function createRoom() {
@@ -69,78 +109,92 @@ async function createRoom() {
   const email = $("email").value.trim();
   const occasion = $("occasion").value.trim();
   const collectEmails = $("collectEmails").checked;
-  if (!name) { $("lobbyErr").textContent = "enter your name"; return; }
-  if (collectEmails && (!email || !isEmailValid(email))) {
-    $("lobbyErr").textContent = "enter a valid email"; return;
+  if (!name) { lobbyError("Add your name first."); $("name").focus(); return; }
+  if (collectEmails && !isEmailValid(email)) {
+    lobbyError("Add a valid email."); $("email").focus(); return;
   }
   profile.set({ name, email });
 
-  const res = await fetch("/api/rooms", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, occasion, collectEmails }),
-  });
-  if (!res.ok) { $("lobbyErr").textContent = "couldn't create draw"; return; }
-  const { roomId, hostId, hostToken } = await res.json();
-  store.set(roomId, { memberId: hostId, hostToken });
-  location.hash = roomId;
-  enterRoom(roomId, { name, email, hostToken });
+  $("create").disabled = true;
+  try {
+    const res = await fetch("/api/rooms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, occasion, collectEmails }),
+    });
+    if (!res.ok) throw new Error();
+    const { roomId, hostId, hostToken } = await res.json();
+    store.set(roomId, { memberId: hostId, hostToken });
+    enterRoom(roomId, { name, email });
+    history.replaceState(null, "", `#${roomId}`);
+  } catch {
+    lobbyError("Couldn't start a draw. Try again.");
+  } finally {
+    $("create").disabled = false;
+  }
 }
 
 function joinRoom(codeOverride) {
   const code = (codeOverride || $("joinCode").value).trim().toUpperCase();
   const name = $("name").value.trim();
   const email = $("email").value.trim();
-  if (!code) { $("lobbyErr").textContent = "enter a draw code"; return; }
-  if (!name) { $("lobbyErr").textContent = "enter your name"; return; }
-  // Email is optional at join time - the room may not collect emails. If one
-  // was typed, it has to look valid though.
-  if (email && !isEmailValid(email)) { $("lobbyErr").textContent = "enter a valid email"; return; }
+  if (!code) { lobbyError("Enter a draw code."); $("joinCode").focus(); return; }
+  if (!name) { lobbyError("Add your name first."); $("name").focus(); return; }
+  // The room's email setting is unknown until we connect, so email is optional here.
+  if (email && !isEmailValid(email)) { lobbyError("That email doesn't look right."); return; }
   profile.set({ name, email });
-  location.hash = code;
   enterRoom(code, { name, email });
+  history.replaceState(null, "", `#${code}`);
 }
 
-function enterRoom(roomId, { name, email, hostToken } = {}) {
-  $("lobbyErr").textContent = "";
+function leaveRoom(msg) {
+  if (socket) { socket.removeAllListeners(); socket.disconnect(); socket = null; }
+  latest = null;
+  hide($("room"));
+  show($("lobby"));
+  history.replaceState(null, "", location.pathname);
+  applyHashMode();
+  if (msg) lobbyError(msg);
+}
+
+function enterRoom(roomId, { name, email } = {}) {
+  lobbyError("");
   const saved = store.get(roomId) || {};
-  hostToken = hostToken || saved.hostToken;
   me = { roomId, memberId: saved.memberId || null, isHost: false };
 
-  let firstJoin = true;
+  let entered = false;
   socket = io();
 
   const doJoin = () => {
+    // On reconnect, send what's in the room form so a stale lobby value never overwrites an edit.
+    const payload = entered
+      ? { name: $("myName").value.trim(), email: $("myEmail").value.trim() }
+      : { name, email };
     socket.emit(
       "join",
-      { roomId, name, email, memberId: me.memberId, hostToken },
+      { roomId, ...payload, memberId: me.memberId, hostToken: saved.hostToken },
       (resp) => {
         if (resp?.error) {
-          if (firstJoin) {
-            $("lobbyErr").textContent = resp.error;
-            socket.disconnect();
-            location.hash = "";
+          if (!entered) {
+            store.drop(roomId);
+            leaveRoom(resp.error === "room not found"
+              ? `No draw found for ${roomId}.`
+              : resp.error);
           }
           return;
         }
         me.memberId = resp.memberId;
         me.isHost = !!resp.isHost;
-        store.set(roomId, {
-          memberId: resp.memberId,
-          hostToken: hostToken || saved.hostToken,
-        });
-        if (firstJoin) {
-          firstJoin = false;
+        store.set(roomId, { memberId: resp.memberId, hostToken: saved.hostToken });
+        if (!entered) {
+          entered = true;
           hide($("lobby"));
           show($("room"));
           $("roomId").textContent = roomId;
-          $("youAre").textContent = me.isHost ? "Host" : "Guest";
-          $("myName").value = name || "";
-          $("myEmail").value = email || "";
-          if (me.isHost) {
-            show($("hostRow"));
-            show($("skipDrawRow"));
-          }
+          $("myName").value = resp.name ?? "";
+          $("myEmail").value = resp.email ?? "";
+          $("hostRow").classList.toggle("hidden", !me.isHost);
+          $("skipDrawRow").classList.toggle("hidden", !me.isHost);
         }
       }
     );
@@ -148,6 +202,14 @@ function enterRoom(roomId, { name, email, hostToken } = {}) {
 
   socket.on("connect", doJoin);
   socket.on("state", (s) => { latest = s; render(); });
+  socket.on("kicked", () => {
+    store.drop(roomId);
+    leaveRoom("The host removed you from this draw.");
+  });
+}
+
+function setInputIfIdle(input, value) {
+  if (document.activeElement !== input && input.value !== value) input.value = value;
 }
 
 function render() {
@@ -155,99 +217,103 @@ function render() {
   const s = latest;
   const drawn = s.state === "drawn";
   const collectEmails = s.collectEmails !== false;
+  const meMember = s.members.find((m) => m.id === me.memberId);
 
-  $("stateLabel").textContent = drawn ? "Drawn" : "Collecting";
-  $("stateLabel").classList.toggle("drawn", drawn);
+  $("room").classList.toggle("drawn", drawn);
+  $("ticketLabel").textContent = s.occasion || "Draw code";
 
   const inDraw = s.members.filter((m) => !m.skipDraw);
   const readyCount = inDraw.filter((m) => m.ready).length;
-  $("counts").textContent = `${readyCount}/${inDraw.length} ready`;
+  $("counts").textContent = drawn
+    ? `${inDraw.length} in the draw`
+    : `${readyCount}/${inDraw.length} ready`;
+  $("readyBar").style.width = inDraw.length
+    ? `${Math.round((readyCount / inDraw.length) * 100)}%`
+    : "0%";
 
-  if (s.occasion) {
-    show($("occasionLine"));
-    $("occasionLine").textContent = s.occasion;
-  } else {
-    hide($("occasionLine"));
-  }
-
-  const meMember = s.members.find((m) => m.id === me.memberId);
   if (meMember) {
-    // Email field hides entirely when the room isn't collecting emails, and
-    // also for a host who's opted out of the draw.
-    const hideEmailField =
-      !collectEmails || (me.isHost && !!meMember.skipDraw);
-    $("myEmailField").classList.toggle("hidden", hideEmailField);
-    if (me.isHost) {
-      $("skipDraw").checked = !!meMember.skipDraw;
-    }
-    if (meMember.skipDraw) {
-      $("myStatus").textContent = "You won't get a pick, just running the draw.";
-    } else if (meMember.ready) {
-      $("myStatus").textContent = "You're ready ✓";
-    } else if (collectEmails) {
-      $("myStatus").textContent = "Fill in your name and email so the host can draw.";
-    } else {
-      $("myStatus").textContent = "Add your name so the host can draw.";
-    }
+    setInputIfIdle($("myName"), meMember.name);
+    const skip = !!meMember.skipDraw;
+    $("myEmailField").classList.toggle("hidden", !collectEmails || skip);
+    if (me.isHost) $("skipDraw").checked = skip;
+    const needs = !meMember.ready && !skip;
+    $("myName").classList.toggle("needs", needs && !$("myName").value.trim());
+    $("myEmail").classList.toggle(
+      "needs",
+      needs && collectEmails && !isEmailValid($("myEmail").value.trim())
+    );
   }
 
-  if (drawn) {
-    hide($("myInfo"));
+  $("myInfo").classList.toggle("hidden", drawn);
+  const result = $("result");
+  if (drawn && meMember) {
+    show(result);
     if (s.yourPick) {
-      show($("result"));
+      $("pickLabel").textContent = "You're giving to";
       $("pickName").textContent = s.yourPick.name;
-      $("pickDetail").textContent = collectEmails
-        ? "Check your inbox for the same info."
-        : "Keep this on screen, the draw doesn't send any emails.";
-    } else if (meMember && meMember.skipDraw) {
-      show($("result"));
-      $("pickName").textContent = "🎁";
-      $("pickDetail").textContent = "You sat this one out, everyone else got their pick.";
-    } else if (meMember) {
-      show($("result"));
-      $("pickName").textContent = "—";
-      $("pickDetail").textContent = "You didn't fill in your info in time.";
+      $("pickDetail").textContent = collectEmails ? "We emailed you too." : "Only shown here, so remember it.";
+    } else if (meMember.skipDraw) {
+      $("pickLabel").textContent = "Names are drawn";
+      $("pickName").textContent = "All set";
+      $("pickDetail").textContent = "You sat this one out.";
+    } else {
+      $("pickLabel").textContent = "Names are drawn";
+      $("pickName").textContent = "Missed it";
+      $("pickDetail").textContent = "You weren't ready in time. Ask the host to redraw.";
     }
   } else {
-    show($("myInfo"));
-    hide($("result"));
+    hide(result);
   }
 
   if (me.isHost) {
-    show($("hostRow"));
     $("resetBtn").classList.toggle("hidden", !drawn);
     $("drawBtn").classList.toggle("hidden", drawn);
-    $("drawBtn").disabled = readyCount < 2;
+    const short = Math.max(0, 2 - readyCount);
+    $("drawBtn").disabled = short > 0;
+    if (!$("drawBtn").dataset.armed) {
+      $("drawBtnText").textContent = short > 0
+        ? `Need ${short} more ready`
+        : (readyCount < inDraw.length ? `Draw ${readyCount} names` : "Draw names");
+    }
   }
 
   const ul = $("members");
-  ul.innerHTML = "";
-  for (const m of s.members) {
+  const frag = document.createDocumentFragment();
+  s.members.forEach((m, i) => {
     const li = document.createElement("li");
     if (m.skipDraw) li.classList.add("skip");
     else if (m.ready) li.classList.add("ready");
     const tags = [];
     if (m.id === me.memberId) tags.push(`<span class="you-tag">you</span>`);
     if (m.isHost) tags.push(`<span class="host-tag">host</span>`);
-    if (m.skipDraw) tags.push(`<span class="skip-tag">not in draw</span>`);
-    const name = m.name || "…";
-    const status = m.skipDraw
-      ? "Running the draw"
-      : (m.ready ? "Ready ✓" : "Needs info");
-    const kick = me.isHost && !m.isHost && m.id !== me.memberId && !drawn
-      ? `<button class="kick-btn" data-id="${m.id}" title="remove">✕</button>`
+    const status = m.skipDraw ? "Sitting out" : (m.ready ? "Ready" : "Needs info");
+    const kick = me.isHost && !m.isHost && !drawn
+      ? `<button class="kick-btn" data-id="${m.id}" aria-label="Remove ${escapeHtml(m.name || "member")}"><svg><use href="#i-x"/></svg></button>`
       : "";
+    const initial = (m.name || "?").trim().charAt(0).toUpperCase() || "?";
     li.innerHTML = `
-      <div class="m-name">${escapeHtml(name)} ${tags.join(" ")}</div>
-      <div class="m-status">${status}</div>
+      <span class="avatar a${i % 5}" aria-hidden="true">${escapeHtml(initial)}</span>
+      <div class="m-body">
+        <div class="m-name"><span class="m-text">${escapeHtml(m.name || "…")}</span>${tags.join("")}</div>
+        <div class="m-status">${status}</div>
+      </div>
       ${kick}
     `;
-    ul.appendChild(li);
+    li.dataset.id = m.id;
+    frag.appendChild(li);
+  });
+  // Rebuild only when the list changed, so member cards don't replay their entry animation.
+  const sig = JSON.stringify(s.members.map((m) => [m.id, m.name, m.ready, m.skipDraw])) + drawn + me.isHost;
+  if (ul.dataset.sig !== sig) {
+    ul.dataset.sig = sig;
+    const known = new Set([...ul.children].map((li) => li.dataset.id));
+    ul.replaceChildren(frag);
+    for (const li of ul.children) if (known.has(li.dataset.id)) li.classList.add("still");
   }
 }
 
 function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) => ({
+  return String(s).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[c]);
 }
@@ -262,74 +328,107 @@ function scheduleMyInfoUpdate(immediate = false) {
     const payload = { name, email };
     if (me.isHost) payload.skipDraw = $("skipDraw").checked;
     socket.emit("update", payload, (r) => {
-      if (r?.error) console.warn(r.error);
+      if (r?.error === "removed") leaveRoom("The host removed you from this draw.");
+      else if (r?.error) toast(r.error, { error: true });
     });
   };
   if (immediate) fire();
   else updateTimer = setTimeout(fire, 300);
 }
 
+// Creating a draw needs the host's email only if picks go out by email.
 function syncLobbyEmailVisibility() {
-  // In create mode, the host's own email is only needed if they're going
-  // to email picks out. In join mode, the email field stays visible but
-  // optional since we don't know the room's setting until we connect.
   const inJoinMode = !$("joinBlock").classList.contains("hidden");
-  const hide = !inJoinMode && !$("collectEmails").checked;
-  $("emailField").classList.toggle("hidden", hide);
+  $("emailField").classList.toggle("hidden", !inJoinMode && !$("collectEmails").checked);
 }
-$("collectEmails").addEventListener("change", syncLobbyEmailVisibility);
 
+$("collectEmails").addEventListener("change", syncLobbyEmailVisibility);
 $("create").addEventListener("click", createRoom);
-$("join").addEventListener("click", () => joinRoom());
+$("joinForm").addEventListener("submit", (e) => { e.preventDefault(); joinRoom(); });
 $("joinHash").addEventListener("click", () => joinRoom(hashCode()));
 $("backToMain").addEventListener("click", () => {
   history.replaceState(null, "", location.pathname);
   applyHashMode();
 });
-window.addEventListener("hashchange", applyHashMode);
+window.addEventListener("hashchange", () => { if (!socket) applyHashMode(); });
 
-$("myName").addEventListener("input", () => scheduleMyInfoUpdate());
-$("myEmail").addEventListener("input", () => scheduleMyInfoUpdate());
-$("myName").addEventListener("blur", () => scheduleMyInfoUpdate());
-$("myEmail").addEventListener("blur", () => scheduleMyInfoUpdate());
+for (const id of ["name", "email", "occasion"]) {
+  $(id).addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    if (hashCode()) joinRoom(hashCode());
+    else createRoom();
+  });
+}
+$("joinCode").addEventListener("input", (e) => {
+  e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+});
+
+for (const id of ["myName", "myEmail"]) {
+  $(id).addEventListener("input", () => scheduleMyInfoUpdate());
+  $(id).addEventListener("blur", () => scheduleMyInfoUpdate(true));
+}
 $("skipDraw").addEventListener("change", () => {
-  const skip = $("skipDraw").checked;
-  $("myEmailField").classList.toggle("hidden", skip);
+  $("myEmailField").classList.toggle("hidden", $("skipDraw").checked);
   scheduleMyInfoUpdate(true);
 });
 
 $("drawBtn").addEventListener("click", () => {
-  $("drawBtn").disabled = true;
+  const btn = $("drawBtn");
+  btn.disabled = true;
   socket.emit("draw", {}, (r) => {
-    $("drawBtn").disabled = false;
-    if (r?.error) { alert(r.error); return; }
+    btn.disabled = false;
+    if (r?.error) { toast(r.error, { error: true }); render(); return; }
     if (r?.emailErrors?.length) {
-      alert(`draw done, but emails failed for: ${r.emailErrors.join(", ")}`);
+      toast(`Drawn, but emails failed for ${r.emailErrors.join(", ")}`, { error: true });
+    } else if (latest?.collectEmails !== false) {
+      toast("Names drawn. Emails are on the way.");
+    } else {
+      toast("Names drawn.");
     }
   });
 });
 
 $("resetBtn").addEventListener("click", () => {
-  if (!confirm("redraw will wipe the previous draw. continue?")) return;
-  socket.emit("reset", {}, (r) => { if (r?.error) alert(r.error); });
+  if (!confirmTap($("resetBtn"), "Tap again to redraw")) return;
+  socket.emit("reset", {}, (r) => { if (r?.error) toast(r.error, { error: true }); });
 });
 
 $("members").addEventListener("click", (e) => {
   const btn = e.target.closest(".kick-btn");
-  if (!btn) return;
-  const id = btn.dataset.id;
-  if (!id) return;
-  if (!confirm("remove this person from the hat?")) return;
-  socket.emit("kick", { memberId: id }, (r) => { if (r?.error) alert(r.error); });
+  if (!btn?.dataset.id) return;
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1";
+    btn.classList.add("confirm");
+    btn.textContent = "Remove";
+    setTimeout(() => {
+      if (!btn.isConnected) return;
+      delete btn.dataset.armed;
+      btn.classList.remove("confirm");
+      btn.innerHTML = `<svg><use href="#i-x"/></svg>`;
+    }, 3000);
+    return;
+  }
+  socket.emit("kick", { memberId: btn.dataset.id }, (r) => {
+    if (r?.error) toast(r.error, { error: true });
+  });
 });
 
 $("copyLink").addEventListener("click", async () => {
   const url = `${location.origin}/#${me.roomId}`;
+  const label = $("copyLinkText");
   try {
+    if (canShare) {
+      await navigator.share({ title: "Gift Draw", url });
+      return;
+    }
     await navigator.clipboard.writeText(url);
-    $("copyLink").textContent = "Copied!";
-    setTimeout(() => ($("copyLink").textContent = "Copy invite"), 1500);
-  } catch {}
+    label.textContent = "Copied!";
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    label.textContent = me.roomId;
+  }
+  setTimeout(() => (label.textContent = inviteLabel), 1600);
 });
 
 applyHashMode();
